@@ -1,0 +1,212 @@
+---
+name: 'Silta Update Image Tags'
+description: >-
+  Update image tags in ArgoCD values files after a successful image build.
+  Queries the registry for the latest tag matching the current branch,
+  updates the values YAML, and pushes the commit.
+
+branding:
+  icon: 'refresh-cw'
+  color: 'green'
+
+inputs:
+  image-names:
+    description: >-
+      Space-separated list of image names to update (e.g., "php nginx shell").
+      By default each name maps to the yq path: .<name>.image.tag
+      For custom paths, use name=path format (e.g., "node=services.node.image").
+      The path should omit the trailing .tag (it is appended automatically).
+    required: true
+  registry:
+    description: 'Harbor registry hostname without https:// (e.g., registry.example.com)'
+    required: true
+  registry-username:
+    description: 'Harbor registry username'
+    required: true
+  registry-password:
+    description: 'Harbor registry password'
+    required: true
+  repository:
+    description: 'Harbor project name (defaults to repo name from GITHUB_REPOSITORY)'
+    required: false
+    default: ''
+  values-file:
+    description: >-
+      Relative path to the values YAML file within the overlay directory
+      (e.g., values/drupal.yaml). Resolved as k8s/<overlay>/<values-file>.
+    required: false
+    default: 'values/drupal.yaml'
+  token:
+    description: >-
+      GitHub token used for checkout and commit. Defaults to github.token.
+      Pass a GitHub App or PAT token to bypass branch protection rules.
+    required: false
+    default: ${{ github.token }}
+  production:
+    description: >-
+      Also update k8s/production/ on the production branch ("true" or "false").
+      Off by default, so a project opts in to "merging to production releases it".
+      The production branch is usually protected, so pass a token that can
+      bypass its rules.
+    required: false
+    default: 'false'
+
+outputs:
+  updated:
+    description: 'Whether any tags were updated ("true" or "false")'
+    value: ${{ steps.update.outputs.updated }}
+  commit-sha:
+    description: 'SHA of the update commit (empty if no changes)'
+    value: ${{ steps.push.outputs.sha }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.head_ref || github.ref_name }}
+        token: ${{ inputs.token }}
+
+    - name: Determine overlay directory
+      id: overlay
+      shell: bash
+      env:
+        UPDATE_PRODUCTION: ${{ inputs.production }}
+        VALUES_FILE: ${{ inputs.values-file }}
+      run: |
+        BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+
+        # Branch → k8s overlay mapping (matches ArgoCD ApplicationSet conventions).
+        case "$BRANCH" in
+          main|master)                OVERLAY="staging" ;;
+          develop)                    OVERLAY="develop" ;;
+          feature/*|hotfix/*|epic/*)  OVERLAY="feature" ;;
+          production)
+            if [ "$UPDATE_PRODUCTION" != "true" ]; then
+              echo "::notice::Production tags are only updated with 'production: true'. Skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            OVERLAY="production"
+            ;;
+          *)
+            echo "::warning::Branch '$BRANCH' does not match any known overlay. Skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+
+        VALUES_PATH="k8s/${OVERLAY}/${VALUES_FILE}"
+
+        if [ ! -f "$VALUES_PATH" ]; then
+          echo "::warning::Values file '${VALUES_PATH}' not found. Skipping."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        {
+          echo "overlay=${OVERLAY}"
+          echo "values_path=${VALUES_PATH}"
+          echo "skip=false"
+        } >> "$GITHUB_OUTPUT"
+        echo "Overlay: ${OVERLAY}, values: ${VALUES_PATH}"
+
+    - name: Query registry and update tags
+      if: steps.overlay.outputs.skip != 'true'
+      id: update
+      shell: bash
+      env:
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        REGISTRY_PASSWORD: ${{ inputs.registry-password }}
+        IMAGE_NAMES: ${{ inputs.image-names }}
+        VALUES: ${{ steps.overlay.outputs.values_path }}
+      run: |
+        REPO="${INPUT_REPOSITORY:-${GITHUB_REPOSITORY##*/}}"
+        BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+        SAFE=$(echo "$BRANCH" | tr '/' '-' | tr '_' '-' | cut -c1-40)
+        UPDATED="false"
+
+        # IMAGE_NAMES is a space-separated list: split on whitespace, no globbing.
+        set -f
+        # shellcheck disable=SC2086
+        for ENTRY in $IMAGE_NAMES; do
+          # Parse name=path format; default path is <name>.image
+          IMAGE_NAME="${ENTRY%%=*}"
+          if [[ "$ENTRY" == *"="* ]]; then
+            YQ_PATH="${ENTRY#*=}"
+          else
+            YQ_PATH="${IMAGE_NAME}.image"
+          fi
+
+          echo "--- Looking up latest tag for ${IMAGE_NAME} (prefix: ${SAFE}-) ---"
+
+          # Query Harbor v2 API for the tag list.
+          TAGS_JSON=$(curl -sf \
+            -u "${REGISTRY_USERNAME}:${REGISTRY_PASSWORD}" \
+            "https://${REGISTRY}/v2/${REPO}/${IMAGE_NAME}/tags/list" 2>/dev/null) || {
+            echo "::warning::Failed to list tags for ${REPO}/${IMAGE_NAME}. Skipping."
+            continue
+          }
+
+          # Filter tags matching <branch>-YYYYMMDDTHHMMSS-<sha>, pick latest alphabetically.
+          LATEST_TAG=$(echo "$TAGS_JSON" | \
+            jq -r --arg prefix "${SAFE}-" \
+              '.tags // [] | map(select(startswith($prefix) and test($prefix + "[0-9]{8}T[0-9]{6}-[a-f0-9]{7}"))) | sort | last // empty')
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "::warning::No tags found for ${REPO}/${IMAGE_NAME} with prefix '${SAFE}-'. Skipping."
+            continue
+          fi
+
+          echo "Latest tag: ${LATEST_TAG}"
+
+          # Read current tag from values file.
+          CURRENT_TAG=$(yq e ".${YQ_PATH}.tag" "$VALUES")
+
+          if [ "$CURRENT_TAG" = "$LATEST_TAG" ]; then
+            echo "${IMAGE_NAME}: already up to date."
+            continue
+          fi
+
+          echo "Updating ${IMAGE_NAME} (${YQ_PATH}.tag): ${CURRENT_TAG} → ${LATEST_TAG}"
+          LATEST_TAG="$LATEST_TAG" yq e -i ".${YQ_PATH}.tag = strenv(LATEST_TAG)" "$VALUES"
+          UPDATED="true"
+        done
+
+        echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
+
+    - name: Commit and push
+      if: steps.overlay.outputs.skip != 'true' && steps.update.outputs.updated == 'true'
+      id: push
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        VALUES: ${{ steps.overlay.outputs.values_path }}
+      run: |
+        BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+
+        # Commit through the GraphQL API instead of git push: GitHub attributes
+        # the commit to the token's owner (github-actions[bot] or the GitHub App)
+        # and signs it, so no git identity needs to be configured.
+        # expectedHeadOid makes the commit fail if the branch moved since checkout.
+        SHA=$(jq -n \
+          --arg repo "$GITHUB_REPOSITORY" \
+          --arg branch "$BRANCH" \
+          --arg head "$(git rev-parse HEAD)" \
+          --arg path "$VALUES" \
+          --arg contents "$(base64 -w0 "$VALUES")" \
+          '{
+            query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+            variables: { input: {
+              branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+              expectedHeadOid: $head,
+              message: { headline: "ci: update image tags [skip ci]" },
+              fileChanges: { additions: [{ path: $path, contents: $contents }] }
+            } }
+          }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')
+
+        echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+        echo "Pushed commit ${SHA}"

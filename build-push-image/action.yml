@@ -1,0 +1,146 @@
+---
+name: 'Silta Build & Push Image'
+description: 'Build and push Docker images to Harbor registry with Silta conventions'
+branding:
+  icon: 'package'
+  color: 'blue'
+
+inputs:
+  image-name:
+    description: 'Image identifier (e.g., php, nginx, node)'
+    required: true
+  dockerfile:
+    description: 'Path to Dockerfile (e.g., silta/php.Dockerfile)'
+    required: true
+  registry:
+    description: 'Harbor registry hostname without https:// (e.g., registry.example.com)'
+    required: true
+  registry-username:
+    description: 'Harbor registry username'
+    required: true
+  registry-password:
+    description: 'Harbor registry password'
+    required: true
+  repository:
+    description: 'Harbor project/repository name (defaults to repo name from GITHUB_REPOSITORY)'
+    required: false
+    default: ''
+  build-context:
+    description: 'Docker build context path'
+    required: false
+    default: '.'
+  artifact-name:
+    description: 'Artifact name to download before building (if empty, assumes checkout already happened)'
+    required: false
+    default: ''
+
+outputs:
+  image-tag:
+    description: 'Full computed image tag (e.g., main-20260519T120000-abc1234)'
+    value: ${{ steps.compute-tag.outputs.tag }}
+  image-url:
+    description: 'Full image URL (e.g., registry.example.com/my-project/php:main-20260519T120000-abc1234)'
+    value: ${{ steps.compute-tag.outputs.url }}
+  branch:
+    description: 'Normalized branch name'
+    value: ${{ steps.compute-tag.outputs.branch }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download artifact
+      if: inputs.artifact-name != ''
+      uses: pyTooling/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+
+    - name: Compute image tag
+      id: compute-tag
+      shell: bash
+      env:
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        REGISTRY: ${{ inputs.registry }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+      run: |
+        # Resolve repository name
+        REPO="${INPUT_REPOSITORY:-${GITHUB_REPOSITORY##*/}}"
+
+        # Normalize branch name
+        BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+        SAFE=$(echo "$BRANCH" | tr '/' '-' | tr '_' '-' | cut -c1-40)
+
+        # Generate UTC timestamp
+        TIMESTAMP=$(date -u +%Y%m%dT%H%M%S)
+
+        # Short SHA (no .git dependency)
+        SHORT_SHA="${GITHUB_SHA:0:7}"
+
+        # Compute tag
+        TAG="${SAFE}-${TIMESTAMP}-${SHORT_SHA}"
+
+        # Compute full image URL
+        URL="${REGISTRY}/${REPO}/${IMAGE_NAME}:${TAG}"
+
+        # Set outputs
+        {
+          echo "tag=${TAG}"
+          echo "url=${URL}"
+          echo "branch=${SAFE}"
+          echo "repository=${REPO}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Harbor registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-password }}
+
+    - name: Ensure Harbor project exists
+      shell: bash
+      env:
+        REPO: ${{ steps.compute-tag.outputs.repository }}
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        REGISTRY_PASSWORD: ${{ inputs.registry-password }}
+      run: |
+        # Check if project exists
+        BODY=$(curl -s \
+          -u "${REGISTRY_USERNAME}:${REGISTRY_PASSWORD}" \
+          "https://${REGISTRY}/api/v2.0/projects?name=${REPO}")
+
+        if echo "$BODY" | grep -q '"project_id"'; then
+          echo "Project '${REPO}' already exists."
+        else
+          # Scan on push and SBOM on push are set at creation: a robot account
+          # usually can't change a project afterwards, and this push is the
+          # project's first.
+          echo "Creating project '${REPO}' (scan and SBOM on push)..."
+          jq -n --arg name "$REPO" \
+            '{project_name: $name, public: false, metadata: {public: "false", auto_scan: "true", auto_sbom_generation: "true"}}' \
+          | curl -s -f -X POST \
+            -u "${REGISTRY_USERNAME}:${REGISTRY_PASSWORD}" \
+            -H "Content-Type: application/json" \
+            "https://${REGISTRY}/api/v2.0/projects" \
+            --data-binary @- \
+            && echo "Project created." \
+            || echo "::warning::Failed to create project (may already exist or lack permissions)."
+        fi
+
+    - name: Build and push image
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.build-context }}
+        file: ${{ inputs.dockerfile }}
+        pull: true
+        push: true
+        tags: ${{ steps.compute-tag.outputs.url }}
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.branch=${{ steps.compute-tag.outputs.branch }}
+        cache-from: type=gha,scope=${{ inputs.image-name }}
+        cache-to: type=gha,scope=${{ inputs.image-name }},mode=max
