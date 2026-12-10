@@ -35,6 +35,13 @@ test_guard_no_state_proceeds() {
   fetch_target
   guard_newer_or_equal staging || fail "skipped without any previous copy"
 }
+test_guard_compares_recorded_with_checkout() {
+  use_stubs; write_repo staging true; push_source main first
+  seed_target staging "${OLD}"
+  fetch_target
+  guard_newer_or_equal staging >/dev/null
+  assert_eq "$(cat "${TEST_TMP}/compare.args")" "${OLD} $(git rev-parse HEAD)" "compare base and head"
+}
 test_guard_ahead_proceeds() { assert_eq "$(guard_case ahead)" "proceed" "ahead"; }
 test_guard_identical_proceeds() { assert_eq "$(guard_case identical)" "proceed" "identical"; }
 test_guard_behind_skips() { assert_eq "$(guard_case behind)" "skip" "behind"; }

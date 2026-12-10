@@ -185,9 +185,9 @@ By pull request against `argocd`:
 
 They differ from the default mode's:
 
-- The workflow must **also run on pushes that touch only `k8s/`**, or values changes never reach `argocd`. Drop `paths-ignore: ["k8s/**"]` (the action no longer commits to the branch, so there is no loop to prevent) and skip the build job instead.
-- Set a `concurrency` group per branch with `cancel-in-progress: false`, so runs of one branch publish in order. The action also refuses to overwrite a copy made from a newer commit.
-- `token` must be allowed to create and push to `argocd`. Protect that branch (it decides what is deployed) and pass a GitHub App token that is on the rule's bypass list; see the [root README](../README.md#secrets-and-variables).
+- The workflow must **also run on pushes that touch only `k8s/`**, or values changes never reach `argocd`. Drop `paths-ignore: ["k8s/**"]`: the action no longer commits to the branch, so there is no loop to prevent.
+- Put a `concurrency` group per branch, with `cancel-in-progress: false`, on the job that runs this action, so runs of one branch publish in order. The action also refuses to overwrite a copy made from a newer commit.
+- `token` must be allowed to create and push to `argocd`. Protect that branch, because it decides what is deployed, and pass a GitHub App token that is on the rule's bypass list; see the [root README](../README.md#secrets-and-variables). With an App token the job needs no `contents: write` permission of its own.
 - `gh`, `git`, `yq` and `jq` must be available (pre-installed on `ubuntu-latest`).
 
 ```yaml
@@ -195,45 +195,17 @@ on:
   push:
     branches: [main, develop, production, "feature/**", "hotfix/**", "epic/**"]
 
-concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  changes:
-    name: What changed
-    runs-on: ubuntu-latest
-    outputs:
-      build: ${{ steps.diff.outputs.build }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: diff
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          # Build unless the push touched only k8s/ and Markdown. A new branch
-          # (no previous commit) always builds.
-          if ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qvE '^k8s/|\.md$'; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          fi
-
   build-image:
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
-    # ... build-push-image as before
+    # ... build-push-image as before, on every push
 
   update-tags:
     name: Publish to argocd
     runs-on: ubuntu-latest
-    needs: [changes, build-image]
-    # Also when the build was skipped: the values still have to be copied.
-    if: always() && (needs.build-image.result == 'success' || needs.build-image.result == 'skipped')
+    needs: build-image
+    concurrency:
+      group: argocd-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/create-github-app-token@v2
         id: app-token
@@ -251,6 +223,17 @@ jobs:
 ```
 
 A repository with several values files calls the action once per file; each call copies every app's file and sets the tags of its own.
+
+The example builds on every push, also one that changes only `k8s/`. That is the safe default: the copy then always gets an image built from the commit it was copied from. Skipping the build for `k8s/`-only pushes saves time, but comparing against the push's previous commit (`github.event.before`) is not enough. When several pushes arrive close together GitHub cancels the waiting runs of a concurrency group, and a later `k8s/`-only push would then publish without the code of the cancelled run ever being built. A skip rule has to compare against the commit the directory was last copied from, `sourceCommit` in the state file on `argocd`.
+
+### Limits
+
+- `argocdBranch` must be the boolean `true` or `false`. A quoted `"true"`, `yes` or `1` stops the run.
+- A `valuesFile` must be a plain relative path inside its overlay (letters, digits, `.`, `_`, `-`, `/`), a regular file, and not `.argocd-branch.yaml`. Symbolic links are refused.
+- The paths in `image-names` must be keys of letters, digits, `_` and `-` joined by dots. The tag must be settable there: the run fails when a key on the way holds a plain value.
+- Branch names that differ only in case or in special characters (`feature/a_b`, `feature/a-b`) share one directory, and the last push wins. The directory is deleted when the last of them is gone.
+- The action cannot protect `production/` on `argocd` from other branches: every branch's workflow gets the same token. What protects it is who may change workflows and push branches, as for a `production` branch today.
+- If GitHub Actions is down, nothing is published and nothing new deploys.
 
 ## Requirements
 

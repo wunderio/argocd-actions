@@ -115,15 +115,24 @@ run_tests() {
   else
     tests="$(declare -F | awk '{print $3}' | grep '^test_' || true)"
   fi
+  local status
   for t in ${tests}; do
-    if (
+    # A plain subshell, not the condition of an `if`: there errexit would be off inside the test,
+    # and a failing command in it would go unnoticed.
+    set +e
+    (
+      set -e
       CURRENT_TEST="${t}"
       setup_test
       trap teardown_test EXIT
       "${t}"
-    ); then
+    )
+    status=$?
+    set -e
+    if [[ "${status}" == "0" ]]; then
       echo "PASS ${t}"
     else
+      echo "FAIL ${t} (exit ${status})" >&2
       rc=1
     fi
   done

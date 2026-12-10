@@ -5,13 +5,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-branch.sh"
 OLD=1111111111111111111111111111111111111111
 
 test_publish_first_run_creates_dir() {
-  use_stubs; write_repo staging true; push_source main first
+  use_stubs; write_repo staging true
+  mkdir -p k8s/staging/secrets
+  echo "kind: Secret" > k8s/staging/secrets/db.sops.yaml
+  push_source main first
   stub_registry web "$(built_tag main)"
   main >/dev/null
   assert_eq "$(target_file staging/values/web.yaml | yq e '.web.image.tag' -)" "$(built_tag main)" "tag"
   assert_eq "$(target_file staging/.argocd-branch.yaml | yq e '.sourceCommit' -)" "${GITHUB_SHA}" "state"
   target_file README.md >/dev/null || fail "the new branch has no README"
   ! target_paths | grep -q 'apps.yaml' || fail "apps.yaml was copied"
+  ! target_paths | grep -q 'secrets' || fail "secrets were copied"
   assert_eq "$(output updated)" "true" "updated"
   assert_eq "$(output commit-sha)" "$(ORIGIN_GIT rev-parse refs/heads/argocd)" "commit-sha"
   # The working branch got no commit from CI.
@@ -151,6 +155,108 @@ test_unmapped_branch_is_skipped() {
   main >/dev/null
   assert_eq "$(target_commits)" "0" "commits on argocd"
   assert_eq "$(output updated)" "false" "updated"
+}
+
+# The same directory changes between this run's fetch and its commit (someone pinned a tag): the
+# retry must build from the refreshed branch, so the pinned tag survives a push that builds nothing.
+test_retry_rebuilds_from_the_refreshed_branch() {
+  use_stubs; write_repo staging true
+  yq e -i '.replicas = 3' k8s/staging/values/web.yaml
+  push_source main "more replicas"
+  seed_target staging "${OLD}" prev-1
+  stub_registry web main-20260101T120000-0000000
+  pinning_commit() {
+    if [[ ! -f "${TEST_TMP}/raced" ]]; then
+      touch "${TEST_TMP}/raced"
+      seed_target staging "${OLD}" pinned-9
+    fi
+    stub_commit "$@"
+  }
+  export PUBLISH_CMD=pinning_commit
+  main >/dev/null
+  assert_eq "$(target_file staging/values/web.yaml | yq e '.web.image.tag' -)" "pinned-9" "pinned tag"
+  assert_eq "$(target_file staging/values/web.yaml | yq e '.replicas' -)" "3" "values"
+}
+
+# Two branches with the same slug share a directory. Deleting one of them must not prune it.
+test_prune_keeps_dir_shared_with_a_live_branch() {
+  use_stubs
+  stub_registry web main-20260101T120000-0000000
+  publish_preview feature/a-b
+  publish_preview feature/A-b
+  publish_preview feature/other
+  ORIGIN_GIT update-ref -d refs/heads/feature/A-b
+  main >/dev/null
+  target_file branches/feature-a-b/values/web.yaml >/dev/null || fail "the shared directory was pruned"
+}
+
+# --- The real commit call, with gh replaced by a stub that records the request.
+
+# stub_gh <exit code> <response>: gh prints <response> and exits with <exit code>.
+stub_gh() {
+  printf '%s' "$2" > "${TEST_TMP}/gh.response"
+  cat > "${TEST_TMP}/bin/gh" <<STUB
+#!/usr/bin/env bash
+cat > "${TEST_TMP}/gh.request"
+echo "\$*" > "${TEST_TMP}/gh.args"
+cat "${TEST_TMP}/gh.response"
+echo "gh: some notice" >&2
+exit $1
+STUB
+  chmod +x "${TEST_TMP}/bin/gh"
+}
+
+# real_commit: call commit_changes without the test seam, adding two files and deleting one.
+real_commit() {
+  unset PUBLISH_CMD
+  TARGET_HEAD="2222222222222222222222222222222222222222"
+  ADD="${TEST_TMP}/add"; DEL="${TEST_TMP}/del"
+  mkdir -p "${ADD}/staging/values"
+  echo "a: 1" > "${ADD}/staging/values/web.yaml"
+  head -c 300000 /dev/zero | tr '\0' 'x' > "${ADD}/staging/values/big.yaml"
+  echo "staging/values/old.yaml" > "${DEL}"
+  commit_changes "deploy(staging): main@abc1234" "${ADD}" "${DEL}"
+}
+
+test_real_commit_sends_every_file() {
+  use_stubs
+  stub_gh 0 '{"data":{"createCommitOnBranch":{"commit":{"oid":"3333333333333333333333333333333333333333"}}}}'
+  assert_eq "$(real_commit 2>/dev/null)" "3333333333333333333333333333333333333333" "sha"
+  local req="${TEST_TMP}/gh.request"
+  assert_eq "$(jq -r '.variables.input.branch.branchName' "${req}")" "argocd" "branch"
+  assert_eq "$(jq -r '.variables.input.branch.repositoryNameWithOwner' "${req}")" "acme/site" "repository"
+  assert_eq "$(jq -r '.variables.input.expectedHeadOid' "${req}")" "2222222222222222222222222222222222222222" "head"
+  assert_eq "$(jq -r '.variables.input.message.headline' "${req}")" "deploy(staging): main@abc1234" "headline"
+  assert_eq "$(jq -r '[.variables.input.fileChanges.additions[].path] | join(",")' "${req}")" \
+    "staging/values/big.yaml,staging/values/web.yaml" "additions"
+  assert_eq "$(jq -r '.variables.input.fileChanges.additions[1].contents' "${req}" | base64 -d)" "a: 1" "contents"
+  assert_eq "$(jq -r '.variables.input.fileChanges.additions[0].contents | length' "${req}")" "400000" "large file"
+  assert_eq "$(jq -r '[.variables.input.fileChanges.deletions[].path] | join(",")' "${req}")" \
+    "staging/values/old.yaml" "deletions"
+}
+
+real_commit_status() {
+  local rc=0
+  real_commit >/dev/null 2>&1 || rc=$?
+  echo "${rc}"
+}
+
+test_real_commit_stale_head_is_exit_3() {
+  use_stubs
+  stub_gh 1 '{"data":{"createCommitOnBranch":null},"errors":[{"type":"STALE_DATA","message":"Expected branch to point to \"2222\" but it did not. Pull and try again."}]}'
+  assert_eq "$(real_commit_status)" "3" "exit status"
+}
+
+test_real_commit_refusal_is_exit_4() {
+  use_stubs
+  stub_gh 1 '{"data":{"createCommitOnBranch":null},"errors":[{"type":"UNPROCESSABLE","message":"Repository rule violations found\n\nChanges must be made through a pull request."}]}'
+  assert_eq "$(real_commit_status)" "4" "exit status"
+}
+
+test_real_commit_without_oid_fails() {
+  use_stubs
+  stub_gh 0 '{"data":{"createCommitOnBranch":null}}'
+  assert_eq "$(real_commit_status)" "1" "exit status"
 }
 
 run_tests "$@"

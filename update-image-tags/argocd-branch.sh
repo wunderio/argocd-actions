@@ -22,12 +22,19 @@
 #   IMAGE_NAMES VALUES_FILE UPDATE_PRODUCTION REGISTRY REGISTRY_USERNAME REGISTRY_PASSWORD
 #   INPUT_REPOSITORY GH_TOKEN, plus GitHub's GITHUB_REPOSITORY GITHUB_REF_NAME GITHUB_HEAD_REF
 #   GITHUB_SHA GITHUB_OUTPUT.
+# Optional: RETRY_SLEEP_MAX, the longest wait in seconds before a retry (default 5).
 # Test seams: COMPARE_CMD, CREATE_BRANCH_CMD and PUBLISH_CMD replace the GitHub API calls.
+#
+# Functions report failure with an explicit `return 1`: most are called where `set -e` is off.
 
 TARGET_BRANCH="argocd"
 TARGET_REF="refs/argocd-branch/head"
 STATE_FILE=".argocd-branch.yaml"
 MAX_ATTEMPTS=5
+# A path CI may set: keys of letters, digits, "_" and "-", optional [n] indexes, joined by dots.
+# Anything else would be read by yq as an expression.
+TAG_PATH_PATTERN='^[A-Za-z0-9_-]+(\[[0-9]+\])*(\.[A-Za-z0-9_-]+(\[[0-9]+\])*)*$'
+VALUES_FILE_PATTERN='^[A-Za-z0-9._/-]+$'
 TARGET_HEAD=""
 
 # --- Mode, directory, slug
@@ -36,6 +43,20 @@ TARGET_HEAD=""
 branch_mode_enabled() {
   [[ -f "$1" ]] || return 1
   [[ "$(yq e '.argocdBranch == true and (.argocdBranch | tag) == "!!bool"' "$1" 2>/dev/null)" == "true" ]]
+}
+
+# branch_mode_valid <apps.yaml>: fails when `argocdBranch` is set to something other than the
+# booleans true and false (a quoted "true", yes, 1). Helm would read some of those as true while
+# this action reads them as false, and the platform would then deploy from a branch nobody writes.
+branch_mode_valid() {
+  local tag
+  [[ -f "$1" ]] || return 0
+  # A file yq cannot read is not this check's business: the default mode never needed apps.yaml.
+  tag="$(yq e '.argocdBranch | tag' "$1" 2>/dev/null)" || return 0
+  if [[ "${tag}" != "!!bool" && "${tag}" != "!!null" ]]; then
+    echo "::error::argocdBranch in $1 must be true or false, unquoted."
+    return 1
+  fi
 }
 
 # branch_slug <branch>: lower case, every character outside [a-z0-9._-] replaced by "-", not
@@ -106,7 +127,7 @@ prev_file() {
 # prev_files <dir>: the paths (relative to <dir>) of the previous copy.
 prev_files() {
   [[ -n "${TARGET_HEAD}" ]] || return 0
-  git ls-tree -r --name-only "${TARGET_REF}" -- "$1/" | sed "s|^$1/||"
+  git -c core.quotePath=false ls-tree -r --name-only "${TARGET_REF}" -- "$1/" | sed "s|^$1/||"
 }
 
 # prev_state <dir> <yq expression>: evaluated on the directory's state; nothing without a state.
@@ -164,57 +185,153 @@ value_at() {
   yq e ".$2 // \"\"" "$1"
 }
 
-# set_string <file> <path> <value>
+# set_string <file> <path> <value>: fails also when the value did not land. yq changes nothing,
+# without an error, when a key on the way holds a scalar.
 set_string() {
-  V="$3" yq e -i ".$2 = strenv(V)" "$1"
+  V="$3" yq e -i ".$2 = strenv(V)" "$1" || return 1
+  [[ "$(yq e ".$2" "$1")" == "$3" ]]
+}
+
+valid_tag_path() {
+  [[ "$1" =~ ${TAG_PATH_PATTERN} ]]
+}
+
+# clean_values_file <path>: the path without a leading "./". Fails unless it is a plain relative
+# path that stays inside its directory and is not the state file.
+clean_values_file() {
+  local f="$1"
+  while [[ "${f}" == ./* ]]; do f="${f#./}"; done
+  [[ "${f}" =~ ${VALUES_FILE_PATTERN} ]] || return 1
+  [[ "${f}" != /* && "${f}" != */ && "${f}" != *//* && "${f}" != "${STATE_FILE}" ]] || return 1
+  case "/${f}/" in */../* | */./*) return 1 ;; esac
+  printf '%s\n' "${f}"
+}
+
+# has_symlink <root> <relative path>: true when the file or a directory on the way is a symbolic
+# link. A link could copy a file from outside the overlay (or outside the repository) to the branch.
+has_symlink() {
+  local p="$1" seg rest="$2"
+  while [[ -n "${rest}" ]]; do
+    seg="${rest%%/*}"
+    p="${p}/${seg}"
+    [[ ! -L "${p}" ]] || return 0
+    [[ "${rest}" == */* ]] || break
+    rest="${rest#*/}"
+  done
+  return 1
+}
+
+# valid_yaml <file>
+valid_yaml() {
+  yq e '.' "$1" >/dev/null 2>&1
 }
 
 # build_dir <dir> <out>: write the complete new content of <dir> into the empty directory <out>:
-# the values file of every app of the overlay's apps.yaml, and the state file.
+# the values file of every app of the overlay's apps.yaml, and the state file. Fails rather than
+# write a copy that differs from what the source and the previous copy say.
 build_dir() {
-  local dir="$1" out="$2" branch overlay apps files f src prev path value entry image yq_path latest
-  local state="$2/${STATE_FILE}" own_listed="false"
+  local -  # `set -f` below ends with the function
+  local dir="$1" out="$2" branch overlay apps raw files f clean src prev paths path value entry image
+  local yq_path latest own state="$2/${STATE_FILE}" own_listed="false" has_prev
   branch="$(current_branch)"
-  overlay="$(overlay_for "${branch}")"
+  overlay="$(overlay_for "${branch}")" || return 1
   apps="k8s/${overlay}/apps.yaml"
-  files="$(yq e '.apps[].valuesFile // ""' "${apps}" | grep -v '^$' | sort -u || true)"
 
-  {
-    echo "# Written by CI (update-image-tags). Do not edit."
-    SB="${branch}" SC="$(source_commit)" \
-      yq e -n '.sourceBranch = strenv(SB) | .sourceCommit = strenv(SC) | .tagPaths = {}'
-  } > "${state}"
-
-  prev="$(mktemp)"
+  if ! own="$(clean_values_file "${VALUES_FILE}")"; then
+    echo "::error::The values-file input '${VALUES_FILE}' must be a plain path inside k8s/${overlay}/."
+    return 1
+  fi
+  if ! raw="$(yq e '.apps[].valuesFile // ""' "${apps}" 2>/dev/null)"; then
+    echo "::error::Could not read the apps of ${apps}."
+    return 1
+  fi
+  files=""
   while read -r f; do
     [[ -n "${f}" ]] || continue
-    if [[ "${f}" == /* || "${f}" == *..* ]]; then
-      echo "::error::valuesFile '${f}' in ${apps} must stay inside k8s/${overlay}/."
+    if ! clean="$(clean_values_file "${f}")"; then
+      echo "::error::valuesFile '${f}' in ${apps} must be a plain path inside k8s/${overlay}/" \
+        "(letters, digits, '.', '_', '-' and '/'; no '..'; not ${STATE_FILE})."
       return 1
     fi
+    files+="${clean}"$'\n'
+  done <<<"${raw}"
+  files="$(sort -u <<<"${files}")"
+
+  echo "# Written by CI (update-image-tags). Do not edit." > "${state}" || return 1
+  SB="${branch}" SC="$(source_commit)" \
+    yq e -n '.sourceBranch = strenv(SB) | .sourceCommit = strenv(SC) | .tagPaths = {}' >> "${state}" || return 1
+
+  prev="$(mktemp)"
+  if prev_file "${dir}" "${STATE_FILE}" > "${prev}" && ! valid_yaml "${prev}"; then
+    echo "::error::${dir}/${STATE_FILE} on ${TARGET_BRANCH}, the state of the previous copy, is not valid YAML." \
+      "Repair it with a pull request against ${TARGET_BRANCH}."
+    rm -f "${prev}"
+    return 1
+  fi
+
+  while read -r f; do
+    [[ -n "${f}" ]] || continue
     src="k8s/${overlay}/${f}"
+    if has_symlink "k8s/${overlay}" "${f}"; then
+      echo "::error::valuesFile ${src} is, or is inside, a symbolic link. Only regular files are copied."
+      rm -f "${prev}"
+      return 1
+    fi
     if [[ ! -f "${src}" ]]; then
       echo "::error::${apps} names ${src}, which does not exist."
+      rm -f "${prev}"
       return 1
     fi
-    mkdir -p "$(dirname "${out}/${f}")"
-    cp "${src}" "${out}/${f}"
+    if ! { mkdir -p "$(dirname "${out}/${f}")" && cp "${src}" "${out}/${f}"; }; then
+      echo "::error::Could not copy ${src}."
+      rm -f "${prev}"
+      return 1
+    fi
 
-    if [[ "${f}" == "${VALUES_FILE}" ]]; then
+    if [[ "${f}" == "${own}" ]]; then
       own_listed="true"
       continue
     fi
     # Another app's file: the tags CI set there earlier stay as they are in the previous copy.
     prev_file "${dir}" "${f}" > "${prev}" 2>/dev/null || continue
+    if ! valid_yaml "${prev}"; then
+      echo "::error::The previous copy of ${f} (${dir}/${f} on ${TARGET_BRANCH}) is not valid YAML." \
+        "Repair it with a pull request against ${TARGET_BRANCH}."
+      rm -f "${prev}"
+      return 1
+    fi
+    if ! paths="$(F="${f}" prev_state "${dir}" '(.tagPaths[strenv(F)] // [])[]' 2>/dev/null)"; then
+      echo "::error::Could not read tagPaths in ${dir}/${STATE_FILE} on ${TARGET_BRANCH}."
+      rm -f "${prev}"
+      return 1
+    fi
     while read -r path; do
       [[ -n "${path}" ]] || continue
-      value="$(value_at "${prev}" "${path}")"
+      if ! valid_tag_path "${path}"; then
+        echo "::error::tagPaths in ${dir}/${STATE_FILE} on ${TARGET_BRANCH} has an entry that is not a plain path."
+        rm -f "${prev}"
+        return 1
+      fi
+      if ! value="$(value_at "${prev}" "${path}" 2>/dev/null)"; then
+        echo "::error::Could not read ${path} in the previous copy of ${f}."
+        rm -f "${prev}"
+        return 1
+      fi
       [[ -n "${value}" ]] || continue
-      set_string "${out}/${f}" "${path}" "${value}"
-      F="${f}" P="${path}" yq e -i '.tagPaths[strenv(F)] += [strenv(P)]' "${state}"
-    done < <(F="${f}" prev_state "${dir}" '(.tagPaths[strenv(F)] // [])[]')
+      if ! set_string "${out}/${f}" "${path}" "${value}" 2>/dev/null ||
+        ! F="${f}" P="${path}" yq e -i '.tagPaths[strenv(F)] += [strenv(P)]' "${state}"; then
+        echo "::error::Could not set ${path} in the copy of ${src}."
+        rm -f "${prev}"
+        return 1
+      fi
+    done <<<"${paths}"
   done <<<"${files}"
 
+  if [[ -z "${files}" ]]; then
+    echo "::warning::${apps} lists no values files: nothing to copy to ${dir} on ${TARGET_BRANCH}."
+    rm -f "${prev}"
+    return 0
+  fi
   if [[ "${own_listed}" != "true" ]]; then
     echo "::warning::${apps} has no app with valuesFile '${VALUES_FILE}': no image tags set."
     rm -f "${prev}"
@@ -222,19 +339,42 @@ build_dir() {
   fi
 
   # This invocation's own file: one tag per image.
-  f="${VALUES_FILE}"
-  prev_file "${dir}" "${f}" > "${prev}" 2>/dev/null || : > "${prev}"
+  f="${own}"
+  has_prev="false"
+  if prev_file "${dir}" "${f}" > "${prev}" 2>/dev/null; then
+    has_prev="true"
+    if ! valid_yaml "${prev}"; then
+      echo "::error::The previous copy of ${f} (${dir}/${f} on ${TARGET_BRANCH}) is not valid YAML." \
+        "Repair it with a pull request against ${TARGET_BRANCH}."
+      rm -f "${prev}"
+      return 1
+    fi
+  fi
   set -f
   # shellcheck disable=SC2086  # IMAGE_NAMES is a space-separated list
   for entry in ${IMAGE_NAMES}; do
     image="${entry%%=*}"
     if [[ "${entry}" == *"="* ]]; then yq_path="${entry#*=}"; else yq_path="${image}.image"; fi
     path="${yq_path}.tag"
+    if ! valid_tag_path "${path}"; then
+      echo "::error::image-names entry '${entry}': '${yq_path}' must be a plain path" \
+        "(keys of letters, digits, '_' and '-', joined by dots)."
+      rm -f "${prev}"
+      return 1
+    fi
 
     # Default: the previous copy's tag; on the first copy, the source file's (the seed).
     value=""
-    [[ ! -s "${prev}" ]] || value="$(value_at "${prev}" "${path}")"
-    [[ -n "${value}" ]] || value="$(value_at "${out}/${f}" "${path}")"
+    if [[ "${has_prev}" == "true" ]] && ! value="$(value_at "${prev}" "${path}" 2>/dev/null)"; then
+      echo "::error::Could not read ${path} in the previous copy of ${f}."
+      rm -f "${prev}"
+      return 1
+    fi
+    if [[ -z "${value}" ]] && ! value="$(value_at "${out}/${f}" "${path}" 2>/dev/null)"; then
+      echo "::error::Could not read ${path} in k8s/${overlay}/${f}."
+      rm -f "${prev}"
+      return 1
+    fi
 
     # The registry's newest tag replaces it only when it was built from this run's commit, so a
     # push that builds nothing does not undo a pinned tag. Production tags move only with
@@ -247,13 +387,19 @@ build_dir() {
     fi
 
     if [[ -n "${value}" ]]; then
-      set_string "${out}/${f}" "${path}" "${value}"
+      if ! set_string "${out}/${f}" "${path}" "${value}" 2>/dev/null; then
+        echo "::error::Could not set ${path} in the copy of k8s/${overlay}/${f}."
+        rm -f "${prev}"
+        return 1
+      fi
     else
       echo "::warning::No tag for ${image} (${path}) in the registry, the previous copy or ${f}."
     fi
-    F="${f}" P="${path}" yq e -i '.tagPaths[strenv(F)] += [strenv(P)]' "${state}"
+    if ! F="${f}" P="${path}" yq e -i '.tagPaths[strenv(F)] += [strenv(P)]' "${state}"; then
+      rm -f "${prev}"
+      return 1
+    fi
   done
-  set +f
   rm -f "${prev}"
 }
 
@@ -265,42 +411,65 @@ build_dir() {
 # may not push there. The commit goes through the GraphQL API, so GitHub signs it and attributes
 # it to the token's owner.
 commit_changes() {
-  local headline="$1" add="$2" del="$3" work payload response
+  local headline="$1" add="$2" del="$3" work list f response errors oid all
   if [[ -n "${PUBLISH_CMD:-}" ]]; then
     "${PUBLISH_CMD}" "${headline}" "${add}" "${del}" "${TARGET_HEAD}"
     return
   fi
   work="$(mktemp -d)"
-  (cd "${add}" && find . -type f | sed 's|^\./||' | sort | while read -r f; do
-    jq -n --arg path "${f}" --arg contents "$(base64 -w0 "${f}")" '{path: $path, contents: $contents}'
-  done) | jq -s . > "${work}/additions.json"
-  jq -R 'select(length > 0) | {path: .}' "${del}" | jq -s . > "${work}/deletions.json"
-  payload="$(jq -n \
-    --arg repo "${GITHUB_REPOSITORY}" --arg branch "${TARGET_BRANCH}" --arg head "${TARGET_HEAD}" \
-    --arg headline "${headline}" \
-    --slurpfile additions "${work}/additions.json" --slurpfile deletions "${work}/deletions.json" \
-    '{
-      query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
-      variables: { input: {
-        branch: { repositoryNameWithOwner: $repo, branchName: $branch },
-        expectedHeadOid: $head,
-        message: { headline: $headline },
-        fileChanges: { additions: $additions[0], deletions: $deletions[0] }
-      } }
-    }')"
+  : > "${work}/additions.ndjson"
+  if ! list="$(cd "${add}" && find . -type f | sed 's|^\./||' | sort)"; then
+    rm -rf "${work}"
+    return 1
+  fi
+  while read -r f; do
+    [[ -n "${f}" ]] || continue
+    # Contents go through a file: as an argument a large file would exceed the system's limit.
+    if ! base64 -w0 "${add}/${f}" > "${work}/contents" ||
+      ! jq -n --arg path "${f}" --rawfile contents "${work}/contents" \
+        '{path: $path, contents: $contents}' >> "${work}/additions.ndjson"; then
+      echo "::error::Could not read ${f} for the commit." >&2
+      rm -rf "${work}"
+      return 1
+    fi
+  done <<<"${list}"
+  if ! jq -s . "${work}/additions.ndjson" > "${work}/additions.json" ||
+    ! jq -R 'select(length > 0) | {path: .}' "${del}" > "${work}/deletions.ndjson" ||
+    ! jq -s . "${work}/deletions.ndjson" > "${work}/deletions.json" ||
+    ! jq -n \
+      --arg repo "${GITHUB_REPOSITORY}" --arg branch "${TARGET_BRANCH}" --arg head "${TARGET_HEAD}" \
+      --arg headline "${headline}" \
+      --slurpfile additions "${work}/additions.json" --slurpfile deletions "${work}/deletions.json" \
+      '{
+        query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        variables: { input: {
+          branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+          expectedHeadOid: $head,
+          message: { headline: $headline },
+          fileChanges: { additions: $additions[0], deletions: $deletions[0] }
+        } }
+      }' > "${work}/payload.json"; then
+    echo "::error::Could not build the commit request." >&2
+    rm -rf "${work}"
+    return 1
+  fi
+  # gh's own messages stay out of the response, which must be JSON.
+  response="$(gh api graphql --input - < "${work}/payload.json" 2> "${work}/stderr")" || true
+  errors="$(cat "${work}/stderr")"
   rm -rf "${work}"
-  if response="$(gh api graphql --input - <<<"${payload}" 2>&1)"; then
-    jq -r '.data.createCommitOnBranch.commit.oid' <<<"${response}"
+  oid="$(jq -r '.data.createCommitOnBranch.commit.oid // empty' <<<"${response}" 2>/dev/null)" || oid=""
+  if [[ "${oid}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "${oid}"
     return 0
   fi
-  if grep -qiE 'expected branch to point to|STALE_DATA|was modified' <<<"${response}"; then
+  all="${response}"$'\n'"${errors}"
+  if grep -qiE 'expected branch to point to|but expected|STALE_DATA|was modified' <<<"${all}"; then
     return 3
   fi
-  if grep -qiE 'rule violations|protected branch|not accessible|FORBIDDEN|permission' <<<"${response}"; then
-    echo "${response}" >&2
+  echo "${all}" >&2
+  if grep -qiE 'rule violations|protected branch|not accessible|FORBIDDEN|permission' <<<"${all}"; then
     return 4
   fi
-  echo "${response}" >&2
   return 1
 }
 
@@ -373,6 +542,10 @@ publish_dir() {
         ;;
       3)
         echo "${TARGET_BRANCH} moved (attempt ${attempt} of ${MAX_ATTEMPTS}); fetching it again."
+        # Runs for several environments that finish together would otherwise collide again.
+        if ((${RETRY_SLEEP_MAX:-5} > 0)); then
+          sleep "$((RANDOM % (${RETRY_SLEEP_MAX:-5} + 1)))"
+        fi
         fetch_target || return 1
         if ! guard_newer_or_equal "${dir}"; then
           set_output updated false
@@ -393,36 +566,39 @@ publish_dir() {
   return 1
 }
 
-# prune_branch_dirs <current dir>: delete the branches/<slug>/ directories whose source branch no
-# longer exists. Best effort: a failure is a warning, the next run tries again.
+# prune_branch_dirs <current dir>: delete the branches/<slug>/ directories that no existing branch
+# maps to. Two branches can share a slug, so a directory stays while any of them exists. Best
+# effort: a failure is a warning, the next run tries again.
 prune_branch_dirs() {
-  local current="$1" state_path dir branch heads add del pruned=() rc
+  local current="$1" heads ref dir state_path live=$'\n' add del pruned=() rc errors
   [[ -n "${TARGET_HEAD}" ]] || return 0
+  if ! heads="$(git ls-remote --heads origin 2>/dev/null)" || [[ -z "${heads}" ]]; then
+    echo "::warning::Could not list the branches of origin; nothing pruned."
+    return 0
+  fi
+  while read -r _ ref; do
+    dir="$(target_dir "${ref#refs/heads/}")" || continue
+    live+="${dir}"$'\n'
+  done <<<"${heads}"
+
   del="$(mktemp)"
   while read -r state_path; do
     [[ -n "${state_path}" ]] || continue
     dir="${state_path%/"${STATE_FILE}"}"
-    [[ "${dir}" != "${current}" ]] || continue
-    branch="$(git show "${TARGET_REF}:${state_path}" | yq e '.sourceBranch // ""' -)"
-    [[ -n "${branch}" ]] || continue
-    if ! heads="$(git ls-remote --heads origin "refs/heads/${branch}" 2>/dev/null)"; then
-      echo "::warning::Could not check whether ${branch} still exists; nothing pruned."
-      rm -f "${del}"
-      return 0
-    fi
-    if [[ -z "${heads}" ]]; then
-      git ls-tree -r --name-only "${TARGET_REF}" -- "${dir}/" >> "${del}"
-      pruned+=("${dir}")
-    fi
-  done < <(git ls-tree -r --name-only "${TARGET_REF}" -- branches/ | grep "/${STATE_FILE}\$" || true)
+    [[ "${dir}" != "${current}" && "${live}" != *$'\n'"${dir}"$'\n'* ]] || continue
+    git -c core.quotePath=false ls-tree -r --name-only "${TARGET_REF}" -- "${dir}/" >> "${del}"
+    pruned+=("${dir}")
+  done < <(git -c core.quotePath=false ls-tree -r --name-only "${TARGET_REF}" -- branches/ |
+    grep -E "^branches/[^/]+/${STATE_FILE//./\\.}\$" || true)
 
   if ((${#pruned[@]})); then
     add="$(mktemp -d)"
     rc=0
-    commit_changes "prune: ${pruned[*]}" "${add}" "${del}" >/dev/null 2>&1 || rc=$?
+    errors="$(commit_changes "prune: ${pruned[*]}" "${add}" "${del}" 2>&1 >/dev/null)" || rc=$?
     if [[ "${rc}" == "0" ]]; then
       echo "Pruned ${pruned[*]} from ${TARGET_BRANCH}."
     else
+      [[ -z "${errors}" ]] || echo "${errors}"
       echo "::warning::Could not prune ${pruned[*]} from ${TARGET_BRANCH}; the next run tries again."
     fi
     rm -rf "${add}"

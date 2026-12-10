@@ -58,10 +58,11 @@ write_repo() {
 # use_stubs: route the script's API calls to the stubs above, and set the inputs of a plain run.
 use_stubs() {
   export PUBLISH_CMD=stub_commit CREATE_BRANCH_CMD=stub_create_branch COMPARE_CMD=stub_compare
-  export IMAGE_NAMES="web" VALUES_FILE="values/web.yaml" UPDATE_PRODUCTION="false"
+  export IMAGE_NAMES="web" VALUES_FILE="values/web.yaml" UPDATE_PRODUCTION="false" RETRY_SLEEP_MAX=0
   COMPARE_STATUS="ahead"
 }
 stub_compare() {
+  echo "$1 $2" > "${TEST_TMP}/compare.args"
   [[ "${COMPARE_STATUS}" != "error" ]] || return 1
   echo "${COMPARE_STATUS}"
 }

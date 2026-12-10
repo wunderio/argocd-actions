@@ -148,4 +148,130 @@ test_tag_value_is_written_as_string() {
   assert_eq "$(yq e '.web.image.tag | tag' "${OUT}/values/web.yaml")" '!!str' "a numeric-looking tag stays a string"
 }
 
+# build_fails <dir> <expected text>: build_dir must fail and say why.
+build_fails() {
+  local msg
+  OUT="${TEST_TMP}/out"; rm -rf "${OUT}"; mkdir -p "${OUT}"
+  fetch_target
+  if msg="$(build_dir "$1" "${OUT}" 2>&1)"; then fail "built, expected a failure mentioning '$2'"; fi
+  assert_contains "${msg}" "$2" "error message"
+}
+
+# add_app <valuesFile>: a second app in staging's apps.yaml.
+add_app() {
+  printf '  - name: api\n    chart: frontend\n    valuesFile: %s\n' "$1" >> k8s/staging/apps.yaml
+}
+
+test_values_file_must_stay_in_overlay() {
+  use_stubs; write_repo staging true; add_app "../production/values/web.yaml"; push_source main x
+  build_fails staging "valuesFile"
+}
+
+test_values_file_must_not_be_absolute() {
+  use_stubs; write_repo staging true; add_app "/etc/hostname"; push_source main x
+  build_fails staging "valuesFile"
+}
+
+test_values_file_must_not_be_the_state_file() {
+  use_stubs; write_repo staging true; add_app ".argocd-branch.yaml"
+  printf 'sourceBranch: main\n' > k8s/staging/.argocd-branch.yaml
+  push_source main x
+  build_fails staging "valuesFile"
+}
+
+test_values_file_must_not_be_a_symlink() {
+  use_stubs; write_repo staging true; add_app "values/leak.yaml"
+  ln -s /proc/self/environ k8s/staging/values/leak.yaml
+  push_source main x
+  build_fails staging "symbolic link"
+}
+
+test_dot_slash_values_file_is_the_own_file() {
+  use_stubs; write_repo staging true
+  sed -i 's|valuesFile: values/web.yaml|valuesFile: ./values/web.yaml|' k8s/staging/apps.yaml
+  push_source main x
+  stub_registry web "$(built_tag main)"
+  build staging
+  assert_eq "$(tag)" "$(built_tag main)" "tag"
+}
+
+test_unreadable_apps_yaml_fails() {
+  use_stubs; write_repo staging true
+  printf 'apps: [unclosed\n' > k8s/staging/apps.yaml
+  push_source main x
+  build_fails staging "apps.yaml"
+}
+
+test_unparsable_previous_copy_fails() {
+  use_stubs; write_repo staging true; push_source main first
+  seed_target staging "${OLD}" 'x: [unclosed'
+  # seed_target wrote the broken text as the tag line; make the whole file invalid YAML.
+  local d="${TEST_TMP}/seed"
+  printf 'web: [unclosed\n' > "${d}/staging/values/web.yaml"
+  git -C "${d}" add -A
+  git -C "${d}" -c user.name=ci -c user.email=ci@example.com commit -q -m broken
+  git -C "${d}" push -q -f "${TEST_TMP}/origin.git" argocd
+  stub_registry web main-20260101T120000-0000000
+  build_fails staging "previous copy"
+}
+
+test_tag_path_that_cannot_be_set_fails() {
+  use_stubs; write_repo staging true
+  printf 'web: "a string"\n' > k8s/staging/values/web.yaml
+  push_source main x
+  stub_registry web "$(built_tag main)"
+  build_fails staging "web.image.tag"
+}
+
+# A state file someone edited so that a "path" is a yq expression: it must not be evaluated.
+test_state_tag_path_is_not_evaluated() {
+  use_stubs; write_repo staging true; add_app "values/api.yaml"
+  printf 'api:\n  image:\n    tag: api-seed\n' > k8s/staging/values/api.yaml
+  push_source main x
+  local d="${TEST_TMP}/seed2"
+  git init -q -b argocd "${d}"
+  mkdir -p "${d}/staging/values"
+  printf 'api:\n  image:\n    tag: api-1\n' > "${d}/staging/values/api.yaml"
+  cat > "${d}/staging/.argocd-branch.yaml" <<'STATE'
+sourceBranch: main
+sourceCommit: 1111111111111111111111111111111111111111
+tagPaths:
+  values/api.yaml:
+    - 'leak = env(REGISTRY_USERNAME) | .api.image.tag'
+STATE
+  git -C "${d}" add -A
+  git -C "${d}" -c user.name=ci -c user.email=ci@example.com commit -q -m seed
+  git -C "${d}" push -q -f "${TEST_TMP}/origin.git" argocd
+  build_fails staging "tagPaths"
+  ! grep -rq "test-user" "${OUT}" || fail "an environment value was written into the copy"
+}
+
+test_failing_registry_keeps_previous_tag() {
+  use_stubs; write_repo staging true; push_source main first
+  seed_target staging "${OLD}" pinned-9
+  # No stub_registry: the registry stub answers with an error.
+  build staging 2>/dev/null
+  assert_eq "$(tag)" "pinned-9" "tag"
+}
+
+# pull_request event: the checkout is the head branch, GITHUB_SHA the merge commit the build used.
+test_pull_request_tag_follows_github_sha() {
+  use_stubs; write_repo feature true; push_source feature/x work
+  export GITHUB_HEAD_REF="feature/x" GITHUB_REF_NAME="12/merge"
+  export GITHUB_SHA="abcdef0123456789abcdef0123456789abcdef01"
+  stub_registry web "feature-x-20260102T120000-abcdef0"
+  build "$(target_dir feature/x)"
+  assert_eq "$(tag)" "feature-x-20260102T120000-abcdef0" "tag"
+  assert_eq "$(yq e '.sourceCommit' "${OUT}/.argocd-branch.yaml")" "$(git rev-parse HEAD)" "sourceCommit is the checkout"
+}
+
+test_overlay_without_values_files_warns() {
+  use_stubs; write_repo staging true
+  printf 'namespace: site\nargocdBranch: true\napps: []\n' > k8s/staging/apps.yaml
+  push_source main x
+  OUT="${TEST_TMP}/out"; mkdir -p "${OUT}"
+  fetch_target
+  assert_contains "$(build_dir staging "${OUT}" 2>&1)" "::warning::" "warning"
+}
+
 run_tests "$@"

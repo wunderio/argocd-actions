@@ -41,4 +41,21 @@ test_branch_mode_enabled() {
   ! branch_mode_enabled k8s/nope/apps.yaml || fail "a missing file is enabled"
 }
 
+# A value Helm would read as true but this action would not: refuse it rather than let the
+# platform read a branch nobody writes.
+test_branch_mode_value_must_be_a_boolean() {
+  local v
+  for v in '"true"' yes On 1; do
+    write_repo staging "${v}"
+    ! branch_mode_valid k8s/staging/apps.yaml 2>/dev/null || fail "argocdBranch: ${v} was accepted"
+  done
+  for v in true false; do
+    write_repo staging "${v}"
+    branch_mode_valid k8s/staging/apps.yaml || fail "argocdBranch: ${v} was refused"
+  done
+  write_repo staging
+  branch_mode_valid k8s/staging/apps.yaml || fail "an absent key was refused"
+  branch_mode_valid k8s/nope/apps.yaml || fail "a missing file was refused"
+}
+
 run_tests "$@"

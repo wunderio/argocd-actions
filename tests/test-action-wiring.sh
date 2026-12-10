@@ -54,4 +54,16 @@ test_mode_step_detects_the_switch() {
   assert_eq "$(mode)" "false" "unmapped branch"
 }
 
+# A switch that is not a plain boolean stops the run before either mode does anything.
+test_mode_step_refuses_a_non_boolean_switch() {
+  mkdir -p k8s/staging
+  printf 'argocdBranch: "true"\napps: []\n' > k8s/staging/apps.yaml
+  step mode .run > "${TEST_TMP}/mode.sh"
+  : > "${GITHUB_OUTPUT}"
+  if GITHUB_ACTION_PATH="${REPO_ROOT}/update-image-tags" bash -e "${TEST_TMP}/mode.sh" >/dev/null; then
+    fail "the mode step accepted a quoted true"
+  fi
+  assert_eq "$(output branch-mode)" "" "no mode was chosen"
+}
+
 run_tests "$@"
