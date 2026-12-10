@@ -3,11 +3,21 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib-branch.sh"
 
 test_slug_vectors() {
-  assert_eq "$(branch_slug feature/login-form)" "feature-login-form" "plain"
-  assert_eq "$(branch_slug hotfix/ABC-123_fix)" "hotfix-abc-123_fix" "upper case and underscore"
-  assert_eq "$(branch_slug epic/v1.2)" "epic-v1.2" "dot"
-  assert_eq "$(branch_slug "feature/it's#1@x")" "feature-it-s-1-x" "punctuation"
-  assert_eq "$(branch_slug "feature/äö")" "feature---" "one dash per non-ASCII character"
+  # <cleaned name>-<first 8 hex digits of the SHA-256 of the exact branch name>. The platform's
+  # pull request ApplicationSet is tested against these same vectors.
+  assert_eq "$(branch_slug feature/login-form)" "feature-login-form-5e6268e3" "plain"
+  assert_eq "$(branch_slug hotfix/ABC-123_fix)" "hotfix-abc-123_fix-9d80f902" "upper case and underscore"
+  assert_eq "$(branch_slug epic/v1.2)" "epic-v1.2-15814250" "dot"
+  assert_eq "$(branch_slug "feature/it's#1@x")" "feature-it-s-1-x-29bbc682" "punctuation"
+  assert_eq "$(branch_slug "feature/äö")" "feature----e2ce6db0" "one dash per non-ASCII character"
+}
+
+# Names that clean to the same text still get directories of their own.
+test_slugs_of_similar_branches_differ() {
+  assert_eq "$(branch_slug 'feature/x#1')" "feature-x-1-96b49fe8" "hash sign"
+  assert_eq "$(branch_slug 'feature/x$1')" "feature-x-1-c9020b71" "dollar sign"
+  assert_eq "$(branch_slug feature/a-b)" "feature-a-b-10b80f5c" "lower case"
+  assert_eq "$(branch_slug feature/A-b)" "feature-a-b-bc41749b" "upper case"
 }
 
 test_target_dir() {
@@ -15,9 +25,9 @@ test_target_dir() {
   assert_eq "$(target_dir master)" "staging" "master"
   assert_eq "$(target_dir develop)" "develop" "develop"
   assert_eq "$(target_dir production)" "production" "production"
-  assert_eq "$(target_dir feature/Login-Form)" "branches/feature-login-form" "feature"
-  assert_eq "$(target_dir hotfix/x)" "branches/hotfix-x" "hotfix"
-  assert_eq "$(target_dir epic/x)" "branches/epic-x" "epic"
+  assert_eq "$(target_dir feature/Login-Form)" "branches/feature-login-form-28bb00e7" "feature"
+  assert_eq "$(target_dir hotfix/x)" "branches/hotfix-x-2d22a096" "hotfix"
+  assert_eq "$(target_dir epic/x)" "branches/epic-x-89cf2b80" "epic"
   ! target_dir release/1 >/dev/null || fail "release/1 has a directory"
 }
 

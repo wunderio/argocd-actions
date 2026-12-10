@@ -63,10 +63,17 @@ branch_mode_valid() {
   fi
 }
 
-# branch_slug <branch>: lower case, every character outside [a-z0-9._-] replaced by "-", not
-# truncated. Per character, not per byte, so the platform computes the same slug.
+# branch_slug <branch>: the branch name in lower case with every character outside [a-z0-9._-]
+# replaced by "-" (per character, not per byte; not truncated), then "-" and the first 8 hex digits
+# of the SHA-256 of the exact name. The hash keeps names apart that clean to the same text
+# (feature/a_b and feature/a-b do not, feature/x#1 and feature/x$1 do). The platform computes the
+# same slug.
 branch_slug() {
-  printf '%s' "$1" | LC_ALL=C.UTF-8 tr '[:upper:]' '[:lower:]' | LC_ALL=C.UTF-8 sed 's/[^a-z0-9._-]/-/g'
+  local clean hash
+  clean="$(printf '%s' "$1" | LC_ALL=C.UTF-8 tr '[:upper:]' '[:lower:]' | LC_ALL=C.UTF-8 sed 's/[^a-z0-9._-]/-/g')"
+  hash="$(printf '%s' "$1" | sha256sum | cut -c1-8)"
+  [[ "${hash}" =~ ^[0-9a-f]{8}$ ]] || return 1
+  printf '%s-%s\n' "${clean}" "${hash}"
 }
 
 # overlay_for <branch>: the k8s/ overlay of the branch.
@@ -86,7 +93,11 @@ target_dir() {
     main | master) echo "staging" ;;
     develop) echo "develop" ;;
     production) echo "production" ;;
-    feature/* | hotfix/* | epic/*) echo "branches/$(branch_slug "$1")" ;;
+    feature/* | hotfix/* | epic/*)
+      local slug
+      slug="$(branch_slug "$1")" || return 1
+      echo "branches/${slug}"
+      ;;
     *) return 1 ;;
   esac
 }
@@ -597,8 +608,7 @@ publish_dir() {
 }
 
 # prune_branch_dirs <current dir>: delete the branches/<slug>/ directories that no existing branch
-# maps to. Two branches can share a slug, so a directory stays while any of them exists. Best
-# effort: a failure is a warning, the next run tries again.
+# maps to. Best effort: a failure is a warning, the next run tries again.
 prune_branch_dirs() {
   local current="$1" heads ref dir state_path live=$'\n' add del pruned=() rc errors
   [[ -n "${TARGET_HEAD}" ]] || return 0

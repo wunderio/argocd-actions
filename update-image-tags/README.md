@@ -146,7 +146,7 @@ The action reads this switch itself; there is no input for it. The Argo CD side 
 | `production` | `production/` |
 | `feature/*` / `hotfix/*` / `epic/*` | `branches/<slug>/` |
 
-`<slug>` is the branch name in lower case with every character outside `a-z 0-9 . _ -` replaced by `-` (`feature/Login-Form` → `feature-login-form`).
+`<slug>` is the branch name in lower case with every character outside `a-z 0-9 . _ -` replaced by `-`, followed by `-` and the first 8 hex digits of the SHA-256 of the exact branch name (`feature/Login-Form` → `feature-login-form-28bb00e7`). The hash gives every branch a directory of its own, also branches whose names differ only in case or in special characters. To find a branch's directory: `printf '%s' 'feature/Login-Form' | sha256sum | cut -c1-8`.
 
 A directory holds the `valuesFile` of every app listed in the overlay's `apps.yaml`, at the same relative path (`staging/values/frontend.yaml`), and a state file, `.argocd-branch.yaml`. Nothing else is copied: not `apps.yaml`, not `secrets/`. The file of an app removed from `apps.yaml` is deleted, and a `branches/<slug>/` directory is deleted once its branch is gone.
 
@@ -231,7 +231,6 @@ The example builds on every push, also one that changes only `k8s/`. That is the
 - `argocdBranch` must be the boolean `true` or `false`. A quoted `"true"`, `yes` or `1` stops the run.
 - A `valuesFile` must be a plain relative path inside its overlay (letters, digits, `.`, `_`, `-`, `/`), a regular file, and not `.argocd-branch.yaml`. Symbolic links are refused, also for `k8s/` and the overlay directory.
 - The paths in `image-names` must be keys of letters, digits, `_` and `-` joined by dots. The tag must be settable there: the run fails when a key on the way holds a plain value.
-- Branch names that differ only in case or in special characters (`feature/a_b`, `feature/a-b`) share one directory, and the last push wins. The directory is deleted when the last of them is gone.
 - The action cannot protect `production/` on `argocd` from other branches: every branch's workflow gets the same token. What protects it is who may change workflows and push branches, as for a `production` branch today.
 - If GitHub Actions is down, nothing is published and nothing new deploys.
 

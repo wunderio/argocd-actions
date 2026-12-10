@@ -124,8 +124,8 @@ test_prune_removes_dir_of_deleted_branch() {
   publish_preview feature/alive
   ORIGIN_GIT update-ref -d refs/heads/feature/gone
   main >/dev/null
-  ! target_paths | grep -q '^branches/feature-gone/' || fail "the deleted branch's directory is still there"
-  target_file branches/feature-alive/values/web.yaml >/dev/null || fail "the live branch's directory is gone"
+  ! target_paths | grep -q '^branches/feature-gone-14fb2095/' || fail "the deleted branch's directory is still there"
+  target_file branches/feature-alive-d72f97f5/values/web.yaml >/dev/null || fail "the live branch's directory is gone"
 }
 
 test_prune_keeps_dir_of_live_branch() {
@@ -134,7 +134,7 @@ test_prune_keeps_dir_of_live_branch() {
   publish_preview feature/one
   publish_preview feature/two
   main >/dev/null
-  target_file branches/feature-one/values/web.yaml >/dev/null || fail "feature/one's directory was pruned"
+  target_file branches/feature-one-13348f8d/values/web.yaml >/dev/null || fail "feature/one's directory was pruned"
 }
 
 test_prune_failure_is_warning() {
@@ -178,8 +178,9 @@ test_retry_rebuilds_from_the_refreshed_branch() {
   assert_eq "$(target_file staging/values/web.yaml | yq e '.replicas' -)" "3" "values"
 }
 
-# Two branches with the same slug share a directory. Deleting one of them must not prune it.
-test_prune_keeps_dir_shared_with_a_live_branch() {
+# Two branches whose names differ only in case have directories of their own: deleting one of them
+# prunes its directory and leaves the other's.
+test_prune_tells_similar_branches_apart() {
   use_stubs
   stub_registry web main-20260101T120000-0000000
   publish_preview feature/a-b
@@ -187,7 +188,8 @@ test_prune_keeps_dir_shared_with_a_live_branch() {
   publish_preview feature/other
   ORIGIN_GIT update-ref -d refs/heads/feature/A-b
   main >/dev/null
-  target_file branches/feature-a-b/values/web.yaml >/dev/null || fail "the shared directory was pruned"
+  target_file branches/feature-a-b-10b80f5c/values/web.yaml >/dev/null || fail "the live branch's directory was pruned"
+  ! target_paths | grep -q '^branches/feature-a-b-bc41749b/' || fail "the deleted branch's directory is still there"
 }
 
 # apps.yaml that lists no apps: the previous files go, as the file of any removed app does, and
