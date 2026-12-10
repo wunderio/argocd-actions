@@ -11,7 +11,15 @@ The Silta project templates (`drupal-project`, `frontend-project`, `nextjs-proje
 | Action | Purpose |
 | :--- | :--- |
 | [`build-push-image`](build-push-image/README.md) | Build a Docker image and push it to Harbor with a Silta tag (`<branch>-<timestamp>-<sha>`). Creates the Harbor project on first push. |
-| [`update-image-tags`](update-image-tags/README.md) | Look up the newest branch tag in Harbor, write it into `k8s/<overlay>/values/*.yaml`, and push the commit. |
+| [`update-image-tags`](update-image-tags/README.md) | Look up the newest branch tag in Harbor, write it into `k8s/<overlay>/values/*.yaml`, and push the commit. With `argocdBranch: true` in the overlay's `apps.yaml`: publish the values files with the tags set to the repository's `argocd` branch instead, with no commit to the working branch. |
+
+## Tests
+
+```bash
+bash tests/run.sh
+```
+
+Needs bash, git, jq and [mikefarah yq](https://github.com/mikefarah/yq) v4. The tests run the action's own scripts against a local git repository with the registry and the GitHub API stubbed.
 
 ## Versioning
 
