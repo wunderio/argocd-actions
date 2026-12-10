@@ -3,7 +3,10 @@ name: 'Silta Update Image Tags'
 description: >-
   Update image tags in ArgoCD values files after a successful image build.
   Queries the registry for the latest tag matching the current branch,
-  updates the values YAML, and pushes the commit.
+  updates the values YAML, and pushes the commit. When the overlay's
+  apps.yaml sets argocdBranch: true, publishes the values files with the
+  tags set to the repository's argocd branch instead, and commits nothing
+  to the working branch.
 
 branding:
   icon: 'refresh-cw'
@@ -54,10 +57,10 @@ inputs:
 outputs:
   updated:
     description: 'Whether any tags were updated ("true" or "false")'
-    value: ${{ steps.update.outputs.updated }}
+    value: ${{ steps.branch.outputs.updated || steps.update.outputs.updated }}
   commit-sha:
     description: 'SHA of the update commit (empty if no changes)'
-    value: ${{ steps.push.outputs.sha }}
+    value: ${{ steps.branch.outputs.commit-sha || steps.push.outputs.sha }}
 
 runs:
   using: 'composite'
@@ -68,7 +71,41 @@ runs:
         ref: ${{ github.head_ref || github.ref_name }}
         token: ${{ inputs.token }}
 
+    # Branch mode: k8s/<overlay>/apps.yaml of this branch sets `argocdBranch: true`.
+    - name: Detect argocd branch mode
+      id: mode
+      shell: bash
+      run: |
+        source "$GITHUB_ACTION_PATH/argocd-branch.sh"
+        BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+        if OVERLAY=$(overlay_for "$BRANCH") && branch_mode_enabled "k8s/${OVERLAY}/apps.yaml"; then
+          echo "branch-mode=true" >> "$GITHUB_OUTPUT"
+          echo "k8s/${OVERLAY}/apps.yaml sets argocdBranch: publishing to the argocd branch."
+        else
+          echo "branch-mode=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Copies the overlay's values files, with the image tags set, to the argocd
+    # branch. Unlike the default mode it also runs for production without
+    # `production: true`: the values are copied, the tags are left alone.
+    - name: Publish to the argocd branch
+      if: steps.mode.outputs.branch-mode == 'true'
+      id: branch
+      shell: bash
+      env:
+        IMAGE_NAMES: ${{ inputs.image-names }}
+        VALUES_FILE: ${{ inputs.values-file }}
+        UPDATE_PRODUCTION: ${{ inputs.production }}
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        REGISTRY_PASSWORD: ${{ inputs.registry-password }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        "$GITHUB_ACTION_PATH/argocd-branch.sh"
+
     - name: Determine overlay directory
+      if: steps.mode.outputs.branch-mode != 'true'
       id: overlay
       shell: bash
       env:
@@ -113,7 +150,7 @@ runs:
         echo "Overlay: ${OVERLAY}, values: ${VALUES_PATH}"
 
     - name: Query registry and update tags
-      if: steps.overlay.outputs.skip != 'true'
+      if: steps.mode.outputs.branch-mode != 'true' && steps.overlay.outputs.skip != 'true'
       id: update
       shell: bash
       env:
@@ -179,7 +216,9 @@ runs:
         echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
 
     - name: Commit and push
-      if: steps.overlay.outputs.skip != 'true' && steps.update.outputs.updated == 'true'
+      if: >-
+        steps.mode.outputs.branch-mode != 'true' && steps.overlay.outputs.skip != 'true'
+        && steps.update.outputs.updated == 'true'
       id: push
       shell: bash
       env:
