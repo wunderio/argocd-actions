@@ -21,13 +21,15 @@ test_prev_file_and_state() {
   assert_eq "$(prev_state develop '.sourceCommit')" "" "state of a directory that does not exist"
 }
 
-# guard_case <compare status>: prints proceed or skip.
+# guard_case <compare status>: prints proceed, skip or error.
 guard_case() {
+  local rc=0
   use_stubs; write_repo staging true; push_source main first
   seed_target staging "${OLD}"
   fetch_target
   COMPARE_STATUS="$1"
-  if guard_newer_or_equal staging >/dev/null; then echo proceed; else echo skip; fi
+  guard_newer_or_equal staging >/dev/null || rc=$?
+  case "${rc}" in 0) echo proceed ;; 1) echo skip ;; *) echo error ;; esac
 }
 
 test_guard_no_state_proceeds() {
@@ -46,6 +48,18 @@ test_guard_ahead_proceeds() { assert_eq "$(guard_case ahead)" "proceed" "ahead";
 test_guard_identical_proceeds() { assert_eq "$(guard_case identical)" "proceed" "identical"; }
 test_guard_behind_skips() { assert_eq "$(guard_case behind)" "skip" "behind"; }
 test_guard_diverged_proceeds() { assert_eq "$(guard_case diverged)" "proceed" "diverged (rebased branch)"; }
-test_guard_lookup_error_proceeds() { assert_eq "$(guard_case error)" "proceed" "failed lookup"; }
+# A commit GitHub no longer knows (the branch was rewritten) cannot be newer than this run's.
+test_guard_unknown_commit_proceeds() { assert_eq "$(guard_case unknown)" "proceed" "unknown commit"; }
+# A lookup that failed for another reason proves nothing: an older run must not publish on it.
+test_guard_lookup_error_is_an_error() { assert_eq "$(guard_case error)" "error" "failed lookup"; }
+test_failed_lookup_fails_the_run_and_publishes_nothing() {
+  use_stubs; write_repo staging true; push_source main first
+  seed_target staging "${OLD}" prev-1
+  local before
+  before="$(ORIGIN_GIT rev-parse refs/heads/argocd)"
+  COMPARE_STATUS="error"
+  if main >/dev/null 2>&1; then fail "the run passed"; fi
+  assert_eq "$(ORIGIN_GIT rev-parse refs/heads/argocd)" "${before}" "argocd head"
+}
 
 run_tests "$@"

@@ -55,6 +55,8 @@ test_branch_mode_value_must_be_a_boolean() {
   done
   write_repo staging
   branch_mode_valid k8s/staging/apps.yaml || fail "an absent key was refused"
+  printf 'argocdBranch: true\napps: [unclosed\n' > k8s/staging/apps.yaml
+  ! branch_mode_valid k8s/staging/apps.yaml 2>/dev/null || fail "an unreadable apps.yaml was accepted"
   branch_mode_valid k8s/nope/apps.yaml || fail "a missing file was refused"
 }
 

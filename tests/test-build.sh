@@ -265,6 +265,21 @@ test_pull_request_tag_follows_github_sha() {
   assert_eq "$(yq e '.sourceCommit' "${OUT}/.argocd-branch.yaml")" "$(git rev-parse HEAD)" "sourceCommit is the checkout"
 }
 
+test_overlay_directory_must_not_be_a_symlink() {
+  use_stubs; write_repo staging true
+  mv k8s/staging k8s/real
+  ln -s real k8s/staging
+  push_source main x
+  build_fails staging "symbolic link"
+}
+
+test_no_tag_anywhere_fails() {
+  use_stubs; write_repo staging true
+  printf 'web:\n  replicas: 1\n' > k8s/staging/values/web.yaml
+  push_source main x
+  build_fails staging "No tag for web"
+}
+
 test_overlay_without_values_files_warns() {
   use_stubs; write_repo staging true
   printf 'namespace: site\nargocdBranch: true\napps: []\n' > k8s/staging/apps.yaml

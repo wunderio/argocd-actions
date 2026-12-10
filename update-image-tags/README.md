@@ -166,7 +166,7 @@ For each image in `image-names`:
 
 1. If the registry's newest tag for the branch was built from this run's commit (it ends in the commit's short SHA), that tag.
 2. Otherwise the tag of the previous copy on `argocd`.
-3. On the very first run, the tag the values file has on the working branch.
+3. On the very first run, the tag the values file has on the working branch. When there is none either, the run fails: a copy without a tag would deploy the chart's default image.
 
 So a push that builds nothing (a change under `k8s/` only) updates the values and leaves the tags alone. Values and the image built from the same push are published in one commit.
 
@@ -186,7 +186,7 @@ By pull request against `argocd`:
 They differ from the default mode's:
 
 - The workflow must **also run on pushes that touch only `k8s/`**, or values changes never reach `argocd`. Drop `paths-ignore: ["k8s/**"]`: the action no longer commits to the branch, so there is no loop to prevent.
-- Put a `concurrency` group per branch, with `cancel-in-progress: false`, on the job that runs this action, so runs of one branch publish in order. The action also refuses to overwrite a copy made from a newer commit.
+- Put a `concurrency` group per branch, with `cancel-in-progress: false`, on the job that runs this action, so runs of one branch publish in order. The action also refuses to overwrite a copy made from a newer commit. When it cannot find out which commit is newer (the GitHub API failed), the run fails and publishes nothing; run it again.
 - `token` must be allowed to create and push to `argocd`. Protect that branch, because it decides what is deployed, and pass a GitHub App token that is on the rule's bypass list; see the [root README](../README.md#secrets-and-variables). With an App token the job needs no `contents: write` permission of its own.
 - `gh`, `git`, `yq` and `jq` must be available (pre-installed on `ubuntu-latest`).
 
@@ -229,7 +229,7 @@ The example builds on every push, also one that changes only `k8s/`. That is the
 ### Limits
 
 - `argocdBranch` must be the boolean `true` or `false`. A quoted `"true"`, `yes` or `1` stops the run.
-- A `valuesFile` must be a plain relative path inside its overlay (letters, digits, `.`, `_`, `-`, `/`), a regular file, and not `.argocd-branch.yaml`. Symbolic links are refused.
+- A `valuesFile` must be a plain relative path inside its overlay (letters, digits, `.`, `_`, `-`, `/`), a regular file, and not `.argocd-branch.yaml`. Symbolic links are refused, also for `k8s/` and the overlay directory.
 - The paths in `image-names` must be keys of letters, digits, `_` and `-` joined by dots. The tag must be settable there: the run fails when a key on the way holds a plain value.
 - Branch names that differ only in case or in special characters (`feature/a_b`, `feature/a-b`) share one directory, and the last push wins. The directory is deleted when the last of them is gone.
 - The action cannot protect `production/` on `argocd` from other branches: every branch's workflow gets the same token. What protects it is who may change workflows and push branches, as for a `production` branch today.

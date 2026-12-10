@@ -51,8 +51,12 @@ branch_mode_enabled() {
 branch_mode_valid() {
   local tag
   [[ -f "$1" ]] || return 0
-  # A file yq cannot read is not this check's business: the default mode never needed apps.yaml.
-  tag="$(yq e '.argocdBranch | tag' "$1" 2>/dev/null)" || return 0
+  # A file yq cannot read may well opt in: stop, rather than fall back to committing to the
+  # working branch.
+  if ! tag="$(yq e '.argocdBranch | tag' "$1" 2>/dev/null)"; then
+    echo "::error::Could not read $1."
+    return 1
+  fi
   if [[ "${tag}" != "!!bool" && "${tag}" != "!!null" ]]; then
     echo "::error::argocdBranch in $1 must be true or false, unquoted."
     return 1
@@ -147,15 +151,29 @@ compare_commits() {
   gh api "repos/${GITHUB_REPOSITORY}/compare/$1...$2" --jq .status
 }
 
-# guard_newer_or_equal <dir>: fails (skip the run) only when the commit being copied is behind the
-# one the directory was last copied from, so a slow old run cannot overwrite a newer copy. A
-# rebased branch (diverged), a commit GitHub no longer knows, and a failed lookup all proceed.
+# guard_newer_or_equal <dir>: decides whether this run may write the directory, so a slow old run
+# cannot overwrite a newer copy. Returns 0 to proceed: no previous copy, the same commit, a newer
+# one, a rebased branch (diverged), or a recorded commit GitHub no longer knows. Returns 1 to skip:
+# the commit being copied is behind the recorded one. Returns 2 when the comparison failed for any
+# other reason: that proves nothing, and the run must not publish on it.
 guard_newer_or_equal() {
-  local recorded head status
+  local recorded head status errors
   recorded="$(prev_state "$1" '.sourceCommit // ""')"
   head="$(source_commit)"
   [[ -n "${recorded}" && "${recorded}" != "${head}" ]] || return 0
-  status="$(compare_commits "${recorded}" "${head}" 2>/dev/null)" || return 0
+  errors="$(mktemp)"
+  if ! status="$(compare_commits "${recorded}" "${head}" 2> "${errors}")"; then
+    if grep -qiE 'HTTP 404|not found|no common ancestor' "${errors}"; then
+      rm -f "${errors}"
+      return 0
+    fi
+    cat "${errors}"
+    rm -f "${errors}"
+    echo "::error::Could not compare this run's commit with the one $1 on ${TARGET_BRANCH} was copied from" \
+      "(${recorded:0:7}). Nothing published; run the workflow again."
+    return 2
+  fi
+  rm -f "${errors}"
   if [[ "${status}" == "behind" ]]; then
     echo "::notice::$1 on ${TARGET_BRANCH} was copied from a newer commit (${recorded:0:7}). Skipping."
     return 1
@@ -207,8 +225,8 @@ clean_values_file() {
   printf '%s\n' "${f}"
 }
 
-# has_symlink <root> <relative path>: true when the file or a directory on the way is a symbolic
-# link. A link could copy a file from outside the overlay (or outside the repository) to the branch.
+# has_symlink <root> <relative path>: true when the file or a directory on the way below <root> is
+# a symbolic link. A link could copy a file from outside the overlay (or outside the repository) to the branch.
 has_symlink() {
   local p="$1" seg rest="$2"
   while [[ -n "${rest}" ]]; do
@@ -237,6 +255,10 @@ build_dir() {
   overlay="$(overlay_for "${branch}")" || return 1
   apps="k8s/${overlay}/apps.yaml"
 
+  if has_symlink "." "${apps}"; then
+    echo "::error::${apps} is, or is inside, a symbolic link. Only regular files are read."
+    return 1
+  fi
   if ! own="$(clean_values_file "${VALUES_FILE}")"; then
     echo "::error::The values-file input '${VALUES_FILE}' must be a plain path inside k8s/${overlay}/."
     return 1
@@ -272,7 +294,7 @@ build_dir() {
   while read -r f; do
     [[ -n "${f}" ]] || continue
     src="k8s/${overlay}/${f}"
-    if has_symlink "k8s/${overlay}" "${f}"; then
+    if has_symlink "." "${src}"; then
       echo "::error::valuesFile ${src} is, or is inside, a symbolic link. Only regular files are copied."
       rm -f "${prev}"
       return 1
@@ -328,7 +350,7 @@ build_dir() {
   done <<<"${files}"
 
   if [[ -z "${files}" ]]; then
-    echo "::warning::${apps} lists no values files: nothing to copy to ${dir} on ${TARGET_BRANCH}."
+    echo "::warning::${apps} lists no values files: the files of ${dir} on ${TARGET_BRANCH} are removed."
     rm -f "${prev}"
     return 0
   fi
@@ -393,7 +415,11 @@ build_dir() {
         return 1
       fi
     else
-      echo "::warning::No tag for ${image} (${path}) in the registry, the previous copy or ${f}."
+      # Publishing without it would deploy whatever image the chart defaults to.
+      echo "::error::No tag for ${image} (${path}): none built from this commit in the registry, none in" \
+        "the previous copy, none in k8s/${overlay}/${f}. Set one there as the seed."
+      rm -f "${prev}"
+      return 1
     fi
     if ! F="${f}" P="${path}" yq e -i '.tagPaths[strenv(F)] += [strenv(P)]' "${state}"; then
       rm -f "${prev}"
@@ -547,9 +573,13 @@ publish_dir() {
           sleep "$((RANDOM % (${RETRY_SLEEP_MAX:-5} + 1)))"
         fi
         fetch_target || return 1
-        if ! guard_newer_or_equal "${dir}"; then
+        rc=0
+        guard_newer_or_equal "${dir}" || rc=$?
+        if [[ "${rc}" == "1" ]]; then
           set_output updated false
           return 0
+        elif [[ "${rc}" != "0" ]]; then
+          return 1
         fi
         ;;
       4)
@@ -607,7 +637,7 @@ prune_branch_dirs() {
 }
 
 main() {
-  local branch dir
+  local branch dir rc=0
   branch="$(current_branch)"
   if ! dir="$(target_dir "${branch}")"; then
     echo "::warning::Branch '${branch}' does not match any known overlay. Skipping."
@@ -617,9 +647,12 @@ main() {
   # Explicit returns: a caller that tests main's status switches off `set -e` inside it.
   fetch_target || return 1
   ensure_target_branch || return 1
-  if ! guard_newer_or_equal "${dir}"; then
+  guard_newer_or_equal "${dir}" || rc=$?
+  if [[ "${rc}" == "1" ]]; then
     set_output updated false
     return 0
+  elif [[ "${rc}" != "0" ]]; then
+    return 1
   fi
   publish_dir "${dir}" || return 1
   # Pruning is best effort and never fails the run.

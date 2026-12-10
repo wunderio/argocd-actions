@@ -63,7 +63,8 @@ use_stubs() {
 }
 stub_compare() {
   echo "$1 $2" > "${TEST_TMP}/compare.args"
-  [[ "${COMPARE_STATUS}" != "error" ]] || return 1
+  [[ "${COMPARE_STATUS}" != "error" ]] || { echo "gh: Bad Gateway (HTTP 502)" >&2; return 1; }
+  [[ "${COMPARE_STATUS}" != "unknown" ]] || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
   echo "${COMPARE_STATUS}"
 }
 

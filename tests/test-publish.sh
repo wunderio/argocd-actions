@@ -190,6 +190,19 @@ test_prune_keeps_dir_shared_with_a_live_branch() {
   target_file branches/feature-a-b/values/web.yaml >/dev/null || fail "the shared directory was pruned"
 }
 
+# apps.yaml that lists no apps: the previous files go, as the file of any removed app does, and
+# the message says so.
+test_overlay_without_apps_removes_its_files() {
+  use_stubs; write_repo staging true; push_source main first
+  seed_target staging "${OLD}" prev-1
+  printf 'namespace: site\nargocdBranch: true\napps: []\n' > k8s/staging/apps.yaml
+  push_source main "no apps"
+  local msg
+  msg="$(main 2>&1)"
+  assert_contains "${msg}" "are removed" "warning"
+  ! target_paths | grep -q '^staging/values/' || fail "values files were left behind"
+}
+
 # --- The real commit call, with gh replaced by a stub that records the request.
 
 # stub_gh <exit code> <response>: gh prints <response> and exits with <exit code>.
